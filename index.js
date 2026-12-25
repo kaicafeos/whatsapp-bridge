@@ -19,6 +19,19 @@
 //
 // Unofficial linked-device sending: WhatsApp may ban the number, especially
 // for bulk/spam. Spare number per cafe, normal volumes only.
+//
+// IN-APP CONNECT (buyer cafe owners never leave Kai Cafe OS, never see
+// Render/GitHub/admin): Message centre creates a one-time pairing code
+// internally and calls, from the browser:
+//   POST /api/connect    { slug, code }        -> { session, qr, state }
+//   GET  /api/qr?slug&session                  -> { qr, state, number }
+//   GET  /api/status?slug&session              -> { state, number }
+//   POST /api/disconnect { slug, session }
+// `session` is a random token returned once; only its SHA-256 hash is kept
+// (memory + whatsapp_bridge_sessions.api_session_hash, 30-min expiry), so
+// QR/status cannot be read by guessing a cafe slug. /admin stays as the
+// developer fallback. Optional env ALLOWED_ORIGINS (comma list) overrides
+// the default CORS origins.
 
 import express from 'express'
 import QRCode from 'qrcode'
@@ -102,6 +115,8 @@ async function saveSessionRow(s) {
       bridge_id: s.bridgeId, cafe_id: s.cafeId, cafe_slug: s.slug,
       cafe_name: s.cafeName, bridge_name: s.bridgeName,
       wa_number: s.waNumberSelf || null,
+      api_session_hash: s.apiSessionHash || null,
+      api_session_expires_at: s.apiSessionExpiresAt || null,
       secret: encrypt({ bridgeToken: s.bridgeToken, auth: s.authData }),
       updated_at: new Date().toISOString(),
     }),
@@ -133,6 +148,8 @@ function newSession(meta) {
     waNumberSelf: '', waNameSelf: '', reconnects: 0, sending: false,
     sentToday: 0, sentDay: new Date().toDateString(),
     stats: { sent: 0, failed: 0, claimed: 0, lastSentAt: null },
+    apiSessionHash: meta.apiSessionHash || null,
+    apiSessionExpiresAt: meta.apiSessionExpiresAt || null,
     logs: [], saveTimer: null, stopped: false,
   }
 }
@@ -187,7 +204,16 @@ async function heartbeat(s) {
       p_wa_number: s.waNumberSelf || null, p_wa_name: s.waNameSelf || null,
       p_wa_connected: s.state === 'connected',
     })
-  } catch (e) { log(s, `Heartbeat failed: ${e.message}`) }
+  } catch (e) {
+    log(s, `Heartbeat failed: ${e.message}`)
+    // Owner disconnected/removed this bridge in the app: drop the live
+    // socket too, not just the DB row, so reconnect starts clean.
+    if (/bridge not connected/i.test(e.message) && !s.stopped) {
+      s.stopped = true; sessions.delete(s.bridgeId)
+      try { await s.sock?.logout().catch(() => {}) } catch { /* already out */ }
+      log(s, 'Bridge revoked in app — WhatsApp session stopped.')
+    }
+  }
 }
 
 async function connectWhatsApp(s) {
@@ -298,6 +324,8 @@ async function boot() {
           bridgeId: row.bridge_id, cafeId: row.cafe_id, slug: row.cafe_slug,
           cafeName: row.cafe_name, bridgeName: row.bridge_name,
           bridgeToken: secret.bridgeToken, authData: secret.auth || null,
+          apiSessionHash: row.api_session_hash || null,
+          apiSessionExpiresAt: row.api_session_expires_at || null,
         }))
       } catch (e) {
         log(null, `Could not restore session ${row.cafe_slug}: ${e.message} — re-add it in /admin.`)
@@ -323,9 +351,164 @@ if (KEEP_ALIVE_URL) {
   }, 10 * 60_000)
 }
 
+
+/* Pair a cafe by slug + one-time code and start its WhatsApp session.
+   Shared by /admin/add and POST /api/connect. The pairing code is
+   single-use: pair_bridge nulls its hash on success. */
+async function pairAndStart(slug, code) {
+  const row = firstRow(await rpc('pair_bridge', { p_slug: slug, p_code: code }))
+  if (!row?.bridge_token) throw new Error('Pairing failed — check slug and code')
+  const old = sessions.get(row.bridge_id)
+  if (old) { old.stopped = true; try { old.sock?.end() } catch { /* noop */ } }
+  const s = newSession({
+    bridgeId: row.bridge_id, cafeId: row.cafe_id, slug: row.cafe_slug || slug,
+    cafeName: row.cafe_name, bridgeName: row.bridge_name,
+    bridgeToken: row.bridge_token,
+  })
+  return s
+}
+
 /* ---------- HTTP: health + admin ---------- */
 const app = express()
 app.use(express.urlencoded({ extended: false }))
+app.use(express.json({ limit: '16kb' }))
+
+/* ---------- in-app connect API (CORS, rate-limited) ---------- */
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ||
+  'https://kaicafeos.vercel.app,http://localhost:5173,http://127.0.0.1:5173')
+  .split(',').map((o) => o.trim()).filter(Boolean)
+app.use('/api', (req, res, next) => {
+  const origin = req.headers.origin || ''
+  if (ALLOWED_ORIGINS.includes(origin)) {
+    res.set('Access-Control-Allow-Origin', origin)
+    res.set('Vary', 'Origin')
+    res.set('Access-Control-Allow-Methods', 'GET,POST,OPTIONS')
+    res.set('Access-Control-Allow-Headers', 'Content-Type')
+    res.set('Access-Control-Max-Age', '86400')
+  }
+  if (req.method === 'OPTIONS') return res.sendStatus(204)
+  next()
+})
+
+/* Simple in-memory rate limit per IP+route (free single instance). */
+const rateHits = new Map()
+function rateLimit(key, max, windowMs) {
+  const now = Date.now()
+  const hits = (rateHits.get(key) || []).filter((ts) => now - ts < windowMs)
+  hits.push(now); rateHits.set(key, hits)
+  if (rateHits.size > 5000) rateHits.clear()
+  return hits.length <= max
+}
+const clientIp = (req) => String(req.headers['x-forwarded-for'] || req.ip || '')
+  .split(',')[0].trim()
+
+const API_SESSION_MS = 30 * 60_000
+const hashToken = (tok) => crypto.createHash('sha256').update(String(tok)).digest('hex')
+function apiState(s) {
+  return {
+    ok: true, slug: s.slug, cafeName: s.cafeName || '',
+    state: s.state, connected: s.state === 'connected',
+    qr: s.state === 'qr' ? s.qrDataUrl || null : null,
+    number: s.state === 'connected' ? s.waNumberSelf || null : null,
+    name: s.state === 'connected' ? s.waNameSelf || null : null,
+  }
+}
+function findApiSession(slug, sessionToken) {
+  if (!slug || !sessionToken) return null
+  const given = Buffer.from(hashToken(sessionToken))
+  for (const s of sessions.values()) {
+    if (s.slug !== slug || !s.apiSessionHash) continue
+    if (s.apiSessionExpiresAt && Date.parse(s.apiSessionExpiresAt) < Date.now()) continue
+    const stored = Buffer.from(s.apiSessionHash)
+    if (stored.length === given.length && crypto.timingSafeEqual(stored, given)) return s
+  }
+  return null
+}
+const apiError = (res, status, error) => res.status(status).json({ ok: false, error })
+
+app.post('/api/connect', async (req, res) => {
+  if (!configured) return apiError(res, 503, 'WhatsApp server is not configured yet.')
+  if (!rateLimit(`connect:${clientIp(req)}`, 10, 10 * 60_000)) {
+    return apiError(res, 429, 'Too many attempts. Wait a few minutes and try again.')
+  }
+  const slug = String(req.body?.slug || '').trim().toLowerCase()
+  const code = String(req.body?.code || '').trim()
+  if (!/^[a-z0-9][a-z0-9-]{0,80}$/.test(slug) || !/^\d{6}$/.test(code)) {
+    return apiError(res, 400, 'Invalid cafe or pairing code.')
+  }
+  if (!rateLimit(`connect-slug:${slug}`, 10, 10 * 60_000)) {
+    return apiError(res, 429, 'Too many attempts for this cafe. Wait a few minutes.')
+  }
+  try {
+    const s = await pairAndStart(slug, code)
+    const session = crypto.randomBytes(32).toString('hex')
+    s.apiSessionHash = hashToken(session)
+    s.apiSessionExpiresAt = new Date(Date.now() + API_SESSION_MS).toISOString()
+    await saveSessionRow(s)
+    await startSession(s)
+    // Give Baileys a moment so the first response usually carries the QR.
+    for (let i = 0; i < 16 && !s.qrDataUrl && s.state !== 'connected'; i++) await sleep(500)
+    log(s, 'In-app connect started — QR shown inside Kai Cafe OS.')
+    res.status(201).json({ ...apiState(s), session, sessionId: s.bridgeId })
+  } catch (e) {
+    log(null, `In-app connect failed (${slug}): ${e.message}`)
+    const invalid = /invalid|expired|pairing/i.test(e.message)
+    apiError(res, invalid ? 401 : 502,
+      invalid ? 'Pairing code expired. Tap Connect WhatsApp again.'
+        : 'WhatsApp server could not start. Try again in a minute.')
+  }
+})
+
+function apiSessionOr404(req, res) {
+  const slug = String(req.query.slug || req.body?.slug || '').trim().toLowerCase()
+  const session = String(req.query.session || req.body?.session || '')
+  const s = findApiSession(slug, session)
+  if (!s) apiError(res, 401, 'Session expired. Tap Connect WhatsApp again.')
+  return s
+}
+
+app.get('/api/status', (req, res) => {
+  if (!rateLimit(`status:${clientIp(req)}`, 240, 60_000)) {
+    return apiError(res, 429, 'Too many requests.')
+  }
+  const s = apiSessionOr404(req, res)
+  if (s) res.json(apiState(s))
+})
+app.get('/api/qr', (req, res) => {
+  if (!rateLimit(`status:${clientIp(req)}`, 240, 60_000)) {
+    return apiError(res, 429, 'Too many requests.')
+  }
+  const s = apiSessionOr404(req, res)
+  if (s) res.json(apiState(s))
+})
+
+app.post('/api/disconnect', async (req, res) => {
+  if (!rateLimit(`disconnect:${clientIp(req)}`, 20, 10 * 60_000)) {
+    return apiError(res, 429, 'Too many requests.')
+  }
+  const s = apiSessionOr404(req, res)
+  if (!s) return
+  try {
+    s.stopped = true
+    try { await s.sock?.logout().catch(() => {}) } catch { /* already out */ }
+    sessions.delete(s.bridgeId)
+    // Kill the bridge token in DB too (trigger drops the saved session row).
+    await sb(`/rest/v1/whatsapp_bridges?id=eq.${s.bridgeId}`, {
+      method: 'PATCH', headers: { Prefer: 'return=minimal' },
+      body: JSON.stringify({
+        status: 'disconnected', token_hash: null,
+        pairing_code_hash: null, pairing_expires_at: null,
+        revoked_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      }),
+    }).catch((e) => log(s, `Disconnect DB update failed: ${e.message}`))
+    await deleteSessionRow(s.bridgeId).catch(() => {})
+    log(s, 'WhatsApp disconnected from inside Kai Cafe OS.')
+    res.json({ ok: true, state: 'disconnected', connected: false })
+  } catch (e) {
+    apiError(res, 502, 'Could not disconnect. Try again.')
+  }
+})
+
 
 app.get('/', (_req, res) => res.json({
   service: 'kai-cafe-os-whatsapp-server-bridge', ok: configured,
@@ -414,17 +597,7 @@ app.post('/admin/add', requireAdmin, async (req, res) => {
   const token = String(req.query.token || '')
   try {
     const slug = String(req.body.slug || '').trim().toLowerCase()
-    const row = firstRow(await rpc('pair_bridge', {
-      p_slug: slug, p_code: String(req.body.code || '').trim(),
-    }))
-    if (!row?.bridge_token) throw new Error('Pairing failed — check slug and code')
-    const old = sessions.get(row.bridge_id)
-    if (old) { old.stopped = true; try { old.sock?.end() } catch { /* noop */ } }
-    const s = newSession({
-      bridgeId: row.bridge_id, cafeId: row.cafe_id, slug: row.cafe_slug || slug,
-      cafeName: row.cafe_name, bridgeName: row.bridge_name,
-      bridgeToken: row.bridge_token,
-    })
+    const s = await pairAndStart(slug, String(req.body.code || '').trim())
     await saveSessionRow(s)
     await startSession(s)
     res.type('html').send(adminPage(token,

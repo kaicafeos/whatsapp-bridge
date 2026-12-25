@@ -62,10 +62,10 @@ Render deploys from GitHub, so:
 
 ## Adding more cafes (selling to other owners)
 
-Same server, no new deploy: each cafe owner sets mode **Server bridge**,
-you (developer) open `/admin`, enter their slug + pairing code, they scan
-the QR with their spare number. Each cafe's queue, cap (300/day) and session
-are separate. One bridge row per cafe recommended.
+Same server, no new deploy: each cafe owner taps **Connect WhatsApp** in
+Message centre and scans the QR shown in the app with their spare number.
+Nothing to install, nowhere else to go. Each cafe's queue, cap (300/day)
+and session are separate. One bridge row per cafe recommended.
 
 ## How it works / safety
 
@@ -76,7 +76,11 @@ are separate. One bridge row per cafe recommended.
   `whatsapp_bridge_sessions`, RLS on, no anon/authenticated access —
   only this server's service-role key can read it.
 - `/health` and `/` are public status only (counts, no numbers/tokens).
-  Everything else needs `BRIDGE_ADMIN_TOKEN`.
+  `/admin` needs `BRIDGE_ADMIN_TOKEN`. In-app API (`/api/connect|qr|status|
+  disconnect`) is CORS-locked to the Kai Cafe OS origin (env
+  `ALLOWED_ORIGINS` to change), rate-limited, and QR/status need the random
+  session token returned once at connect (only its hash stored, 30-min
+  expiry). Pairing codes are single-use.
 - Text messages only. Developer-scope WhatsApp (licence/support) is not
   covered by a cafe bridge.
 
