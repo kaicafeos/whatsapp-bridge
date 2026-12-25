@@ -252,7 +252,14 @@ async function pollOnce(s) {
     await sleep(3_000 + Math.floor(Math.random() * 5_000)) // human-like pacing
     try {
       if (!to || to.length < 11) throw new Error(`Bad WhatsApp number: ${row.recipient}`)
-      const sent = await s.sock.sendMessage(`${to}@s.whatsapp.net`, { text: row.body })
+      let jid = `${to}@s.whatsapp.net`
+      try {
+        const [check] = await s.sock.onWhatsApp(to)
+        if (check?.exists && check.jid) jid = check.jid
+        log(s, `WhatsApp lookup ${to}: exists=${!!check?.exists} jid=${check?.jid || '-'} lid=${check?.lid || '-'}`)
+        if (check?.lid) jid = check.lid
+      } catch (e) { log(s, `WhatsApp lookup failed ${to}: ${e.message}`) }
+      const sent = await s.sock.sendMessage(jid, { text: row.body })
       await rpc('bridge_mark', {
         p_bridge_id: s.bridgeId, p_token: s.bridgeToken, p_id: row.id,
         p_ok: true, p_error: null, p_provider_id: sent?.key?.id || 'server-bridge',
