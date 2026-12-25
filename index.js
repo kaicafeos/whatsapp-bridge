@@ -369,6 +369,8 @@ async function pairAndStart(slug, code) {
 }
 
 /* ---------- HTTP: health + admin ---------- */
+process.on('unhandledRejection', (e) => console.error('[bridge] unhandledRejection (kept alive):', e?.message || e))
+process.on('uncaughtException', (e) => console.error('[bridge] uncaughtException (kept alive):', e?.message || e))
 const app = express()
 app.use(express.urlencoded({ extended: false }))
 app.use(express.json({ limit: '16kb' }))
