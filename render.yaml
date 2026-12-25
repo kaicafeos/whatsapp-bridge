@@ -1,0 +1,20 @@
+# Render Blueprint — one-click deploy of the Kai Cafe OS WhatsApp server bridge.
+# In Render: New + -> Blueprint -> connect the GitHub repo containing this
+# folder -> Render reads this file. Then fill the 3 secret env vars when asked
+# (values are entered in Render's dashboard only, never in code/chat).
+services:
+  - type: web
+    name: kai-whatsapp-bridge
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: SUPABASE_URL
+        sync: false # e.g. https://madvxgcfvvfpdtxwaqgj.supabase.co
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false # Supabase dashboard -> Settings -> API -> service_role (secret!)
+      - key: BRIDGE_ADMIN_TOKEN
+        generateValue: true # Render generates it; copy it from Environment tab
+      - key: DAILY_CAP
+        value: "300"
